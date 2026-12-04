@@ -52,6 +52,9 @@ int UVCButtonCallback::setCallback(JNIEnv *env, jobject button_callback_obj) {
 					mButtonCallbackObj = button_callback_obj = NULL;
 				}
 			}
+		} else if (button_callback_obj) {
+			// already held: the caller made a new global ref for the same object
+			env->DeleteGlobalRef(button_callback_obj);
 		}
 	}
 	pthread_mutex_unlock(&button_mutex);

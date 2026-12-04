@@ -65,6 +65,10 @@ private:
 	int frameMode;
 	size_t frameBytes;
 	pthread_t preview_thread;
+	/** preview_thread was created and has not been joined (touched by the caller's thread only) */
+	bool mPreviewThreadStarted;
+	/** the request* fields hold a mode the device accepted */
+	bool mRequestNegotiated;
 	pthread_mutex_t preview_mutex;
 	pthread_cond_t preview_sync;
 	ObjectArray<uvc_frame_t *> previewFrames;
@@ -99,6 +103,7 @@ private:
 	uvc_frame_t *waitPreviewFrame();
 	void clearPreviewFrame();
 	static void *preview_thread_func(void *vptr_args);
+	void joinPreviewThread();
 	int prepare_preview(uvc_stream_ctrl_t *ctrl);
 	void do_preview(uvc_stream_ctrl_t *ctrl);
 	uvc_frame_t *draw_preview_one(uvc_frame_t *frame, ANativeWindow **window, convFunc_t func, int pixelBytes);

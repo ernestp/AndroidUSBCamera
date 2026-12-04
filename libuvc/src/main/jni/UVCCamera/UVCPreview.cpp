@@ -45,9 +45,11 @@
 #define MAX_FRAME 4
 #define PREVIEW_PIXEL_BYTES 4	// RGBA/RGBX
 #define FRAME_POOL_SZ MAX_FRAME + 2
+// The largest side a mode may have: the sizes below are int products of the device's
+// 16-bit sides, and libuvc's MJPEG decoder refuses larger frames (frame-mjpeg.c,
+// UVC_MAX_FRAME_SIDE). Refusing the mode here means none is negotiated.
+#define MAX_MODE_SIDE 8192
 
-struct timespec ts;
-struct timeval tv;
 
 UVCPreview::UVCPreview(uvc_device_handle_t *devh)
 :	mPreviewWindow(NULL),
@@ -73,6 +75,13 @@ UVCPreview::UVCPreview(uvc_device_handle_t *devh)
 	callbackPixelBytes(2) {
 
 	ENTER();
+	// Not in the initialiser list upstream: stopPreview read them before they were set
+	preview_thread = 0;
+	capture_thread = 0;
+	mPreviewThreadStarted = false;
+	mRequestNegotiated = false;
+	mHasCapturing = false;
+	mPixelFormat = PIXEL_FORMAT_RAW;
 	pthread_cond_init(&preview_sync, NULL);
 	pthread_mutex_init(&preview_mutex, NULL);
     // 初始化并关联 capture_clock_attr
@@ -180,18 +189,36 @@ int UVCPreview::setPreviewSize(int width, int height, int min_fps, int max_fps, 
 	ENTER();
 	
 	int result = 0;
-	if ((requestWidth != width) || (requestHeight != height) || (requestMode != mode)) {
-		requestWidth = width;
-		requestHeight = height;
-		requestMinFps = min_fps;
-		requestMaxFps = max_fps;
-		requestMode = mode;
-		requestBandwidth = bandwidth;
-
+	// Negotiate whenever anything differs from the last mode the device accepted, and
+	// keep the request only once it has: upstream stored it first, so after a refusal
+	// the same call again returned 0 without asking, and a change of fps or bandwidth
+	// alone was never applied.
+	if (!mRequestNegotiated || (requestWidth != width) || (requestHeight != height)
+			|| (requestMode != mode) || (requestMinFps != min_fps) || (requestMaxFps != max_fps)
+			|| (requestBandwidth != bandwidth)) {
 		uvc_stream_ctrl_t ctrl;
 		result = uvc_get_stream_ctrl_format_size_fps(mDeviceHandle, &ctrl,
-			!requestMode ? UVC_FRAME_FORMAT_YUYV : UVC_FRAME_FORMAT_MJPEG,
-			requestWidth, requestHeight, requestMinFps, requestMaxFps);
+			!mode ? UVC_FRAME_FORMAT_YUYV : UVC_FRAME_FORMAT_MJPEG,
+			width, height, min_fps, max_fps);
+		// A device that answers the probe with another size is refused
+		// here, where the caller hears it and tries its next mode, rather than only
+		// on the preview thread, where it would read as no frames.
+		uvc_frame_desc_t *answered;
+		if (!result && !uvc_get_frame_desc(mDeviceHandle, &ctrl, &answered)
+				&& (answered->wWidth != width || answered->wHeight != height)) {
+			LOGW("mode %dx%d asked, device answered %dx%d: refused",
+				width, height, answered->wWidth, answered->wHeight);
+			result = UVC_ERROR_INVALID_MODE;
+		}
+		mRequestNegotiated = !result;
+		if (!result) {
+			requestWidth = width;
+			requestHeight = height;
+			requestMinFps = min_fps;
+			requestMaxFps = max_fps;
+			requestMode = mode;
+			requestBandwidth = bandwidth;
+		}
 	}
 	
 	RETURN(result, int);
@@ -249,6 +276,10 @@ int UVCPreview::setFrameCallback(JNIEnv *env, jobject frame_callback_obj, int pi
 					mFrameCallbackObj = frame_callback_obj = NULL;
 				}
 			}
+		} else if (frame_callback_obj) {
+			// already held: the caller made a new global ref for the same object
+			env->DeleteGlobalRef(frame_callback_obj);
+			frame_callback_obj = mFrameCallbackObj;
 		}
 		if (frame_callback_obj) {
 			mPixelFormat = pixel_format;
@@ -339,47 +370,54 @@ int UVCPreview::startPreview() {
 
 	int result = EXIT_FAILURE;
 	if (!isRunning()) {
-		mIsRunning = true;
+		// A preview thread that ended on its own (its start failed) is joined first
+		joinPreviewThread();
 		pthread_mutex_lock(&preview_mutex);
 		{
 			if (LIKELY(mPreviewWindow)) {
+				mIsRunning = true;
 				result = pthread_create(&preview_thread, NULL, preview_thread_func, (void *)this);
+				if (LIKELY(result == EXIT_SUCCESS)) {
+					mPreviewThreadStarted = true;
+				} else {
+					mIsRunning = false;
+				}
 			}
 		}
 		pthread_mutex_unlock(&preview_mutex);
 		if (UNLIKELY(result != EXIT_SUCCESS)) {
 			LOGW("UVCCamera::window does not exist/already running/could not create thread etc.");
-			mIsRunning = false;
-			pthread_mutex_lock(&preview_mutex);
-			{
-				pthread_cond_signal(&preview_sync);
-			}
-			pthread_mutex_unlock(&preview_mutex);
 		}
 	}
 	RETURN(result, int);
 }
 
-int UVCPreview::stopPreview() {
-	ENTER();
-	bool b = isRunning();
-	if (LIKELY(b)) {
-		mIsRunning = false;
-        pthread_cond_signal(&preview_sync);
-        // jiangdg:fix stopview crash
-        // because of capture_thread may null when called do_preview()
-		if (mHasCapturing) {
-            pthread_cond_signal(&capture_sync);
-            if (capture_thread && pthread_join(capture_thread, NULL) != EXIT_SUCCESS) {
-                LOGW("UVCPreview::terminate capture thread: pthread_join failed");
-            }
-		}
-		if (preview_thread && pthread_join(preview_thread, NULL) != EXIT_SUCCESS) {
+void UVCPreview::joinPreviewThread() {
+	if (mPreviewThreadStarted) {
+		if (pthread_join(preview_thread, NULL) != EXIT_SUCCESS) {
 			LOGW("UVCPreview::terminate preview thread: pthread_join failed");
 		}
+		mPreviewThreadStarted = false;
+	}
+}
+
+int UVCPreview::stopPreview() {
+	ENTER();
+	// Clear the flag and signal under the mutex the preview thread waits with, so the
+	// wake-up cannot land between its check and its wait (it would then wait for ever
+	// for a frame an unplugged camera never sends, and the join below with it).
+	pthread_mutex_lock(&preview_mutex);
+	const bool b = mIsRunning;
+	mIsRunning = false;
+	pthread_cond_broadcast(&preview_sync);
+	pthread_mutex_unlock(&preview_mutex);
+	// The preview thread created the capture thread and joins it before it ends
+	// (do_preview), so joining the preview thread is enough; reading mHasCapturing
+	// here raced its creation.
+	joinPreviewThread();
+	if (LIKELY(b)) {
 		clearDisplay();
 	}
-	mHasCapturing = false;
 	clearPreviewFrame();
 	clearCaptureFrame();
 	// check preview mutex available
@@ -409,6 +447,17 @@ void UVCPreview::uvc_preview_frame_callback(uvc_frame_t *frame, void *vptr_args)
 	if (UNLIKELY(
 		((frame->frame_format != UVC_FRAME_FORMAT_MJPEG) && (frame->actual_bytes < preview->frameBytes))
 		|| (frame->width != preview->frameWidth) || (frame->height != preview->frameHeight) )) {
+		// A dropped frame says so in logcat, the first and then one in
+		// 300: a camera whose every frame is short or the wrong size otherwise
+		// shows nothing and says nothing. One counter for the process,
+		// unsynchronised: a lost count only moves which drop is logged.
+		static int droppedFrames = 0;
+		if (droppedFrames++ % 300 == 0) {
+			LOGW(
+				"frame dropped (format %d, %d of %d bytes, %dx%d for mode %dx%d), %d so far",
+				frame->frame_format, (int) frame->actual_bytes, (int) preview->frameBytes,
+				frame->width, frame->height, preview->frameWidth, preview->frameHeight, droppedFrames);
+		}
 
 #if LOCAL_DEBUG
 		LOGD("broken frame!:format=%d,actual_bytes=%d/%d(%d,%d/%d,%d)",
@@ -452,7 +501,7 @@ uvc_frame_t *UVCPreview::waitPreviewFrame() {
 	uvc_frame_t *frame = NULL;
 	pthread_mutex_lock(&preview_mutex);
 	{
-		if (!previewFrames.size()) {
+		while (isRunning() && !previewFrames.size()) {
 			pthread_cond_wait(&preview_sync, &preview_mutex);
 		}
 		if (LIKELY(isRunning() && previewFrames.size() > 0)) {
@@ -484,6 +533,11 @@ void *UVCPreview::preview_thread_func(void *vptr_args) {
 		if (LIKELY(!result)) {
 			preview->do_preview(&ctrl);
 		}
+		// However it ended (stopped, or its negotiation or stream start failed), the
+		// preview is not running any more: a later startPreview starts it again.
+		pthread_mutex_lock(&preview->preview_mutex);
+		preview->mIsRunning = false;
+		pthread_mutex_unlock(&preview->preview_mutex);
 	}
 	PRE_EXIT();
 	pthread_exit(NULL);
@@ -493,6 +547,11 @@ int UVCPreview::prepare_preview(uvc_stream_ctrl_t *ctrl) {
 	uvc_error_t result;
 
 	ENTER();
+	if (UNLIKELY(requestWidth > MAX_MODE_SIDE || requestHeight > MAX_MODE_SIDE)) {
+		LOGE("mode %dx%d is larger than %d a side: refused",
+			requestWidth, requestHeight, MAX_MODE_SIDE);
+		RETURN(UVC_ERROR_INVALID_PARAM, int);
+	}
 	result = uvc_get_stream_ctrl_format_size_fps(mDeviceHandle, ctrl,
 		!requestMode ? UVC_FRAME_FORMAT_YUYV : UVC_FRAME_FORMAT_MJPEG,
 		requestWidth, requestHeight, requestMinFps, requestMaxFps
@@ -504,6 +563,14 @@ int UVCPreview::prepare_preview(uvc_stream_ctrl_t *ctrl) {
 		uvc_frame_desc_t *frame_desc;
 		result = uvc_get_frame_desc(mDeviceHandle, ctrl, &frame_desc);
 		if (LIKELY(!result)) {
+			// The size the device answered the probe with, not the one
+			// asked for: refused unless it is the mode asked (so capped as that is),
+			// or the buffers below are sized from a device's word unchecked.
+			if (UNLIKELY(frame_desc->wWidth != requestWidth || frame_desc->wHeight != requestHeight)) {
+				LOGE("mode %dx%d asked, device answered %dx%d: refused",
+					requestWidth, requestHeight, frame_desc->wWidth, frame_desc->wHeight);
+				RETURN(UVC_ERROR_INVALID_MODE, int);
+			}
 			frameWidth = frame_desc->wWidth;
 			frameHeight = frame_desc->wHeight;
 			LOGI("frameSize=(%d,%d)@%s", frameWidth, frameHeight, (!requestMode ? "YUYV" : "MJPEG"));
@@ -531,6 +598,7 @@ void UVCPreview::do_preview(uvc_stream_ctrl_t *ctrl) {
 
 	uvc_frame_t *frame = NULL;
 	uvc_frame_t *frame_mjpeg = NULL;
+	int refusedFrames = 0;	// MJPEG frames the decoder refused
 	uvc_error_t result = uvc_start_streaming_bandwidth(
 		mDeviceHandle, ctrl, uvc_preview_frame_callback, (void *)this, requestBandwidth, 0);
     // jiangdg:fix stopview crash
@@ -557,6 +625,13 @@ void UVCPreview::do_preview(uvc_stream_ctrl_t *ctrl) {
 						frame = draw_preview_one(frame, &mPreviewWindow, uvc_any2rgbx, 4);
 						addCaptureFrame(frame);
 					} else {
+						// say why a frame was dropped (a JPEG that is not the
+						// mode's size, an odd width): the first, then one in 300
+						if (refusedFrames++ % 300 == 0) {
+							LOGW(
+								"MJPEG frame refused (err=%d, mode %dx%d), %d so far",
+								result, frameWidth, frameHeight, refusedFrames);
+						}
 						recycle_frame(frame);
 					}
 				}
@@ -571,7 +646,17 @@ void UVCPreview::do_preview(uvc_stream_ctrl_t *ctrl) {
 				}
 			}
 		}
-		pthread_cond_signal(&capture_sync);
+		// The capture thread leaves its loop once isRunning() is false; join it here,
+		// on the thread that created it.
+		if (mHasCapturing) {
+			pthread_mutex_lock(&capture_mutex);
+			pthread_cond_broadcast(&capture_sync);
+			pthread_mutex_unlock(&capture_mutex);
+			if (pthread_join(capture_thread, NULL) != EXIT_SUCCESS) {
+				LOGW("UVCPreview::terminate capture thread: pthread_join failed");
+			}
+			mHasCapturing = false;
+		}
 #if LOCAL_DEBUG
 		LOGI("preview_thread_func:wait for all callbacks complete");
 #endif
@@ -580,7 +665,7 @@ void UVCPreview::do_preview(uvc_stream_ctrl_t *ctrl) {
 		LOGI("Streaming finished");
 #endif
 	} else {
-		uvc_perror(result, "failed start_streaming");
+		LOGE("failed start_streaming: %d", result);
 	}
 
 	EXIT();
@@ -592,7 +677,9 @@ static void copyFrame(const uint8_t *src, uint8_t *dest, const int width, int he
 		memcpy(dest, src, width);
 		dest += stride_dest; src += stride_src;
 	}
-	for (int i = 0; i < height; i += 8) {
+	// The h8 rows above are part of height: looping from 0 here copied 8 rows past the
+	// frame when height is not a multiple of 8 (960x540: 548 rows).
+	for (int i = h8; i < height; i += 8) {
 		memcpy(dest, src, width);
 		dest += stride_dest; src += stride_src;
 		memcpy(dest, src, width);
@@ -749,19 +836,11 @@ uvc_frame_t *UVCPreview::waitCaptureFrame() {
             clock_gettime(CLOCK_MONOTONIC, &tv);
             tv.tv_sec += 1;
             pthread_cond_timedwait(&capture_sync, &capture_mutex,&tv);*/
-                ts.tv_sec = 0;
-                ts.tv_nsec = 0;
-
-            #if _POSIX_TIMERS > 0
-                      clock_gettime(CLOCK_REALTIME, &ts);
-            #else
-                      gettimeofday(&tv, NULL);
-                      ts.tv_sec = tv.tv_sec;
-                      ts.tv_nsec = tv.tv_usec * 1000;
-            #endif
-                      ts.tv_sec += 1;
-                      ts.tv_nsec += 0;
-            pthread_cond_timedwait(&capture_sync, &capture_mutex,&ts);
+			// a local deadline: the file-scope one was shared by every camera's threads
+			struct timespec deadline;
+			clock_gettime(CLOCK_REALTIME, &deadline);
+			deadline.tv_sec += 1;
+			pthread_cond_timedwait(&capture_sync, &capture_mutex, &deadline);
 		}
 		if (LIKELY(isRunning() && captureQueu)) {
 			frame = captureQueu;

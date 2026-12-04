@@ -55,7 +55,7 @@
  * コンストラクタ
  */
 UVCCamera::UVCCamera()
-:	mFd(0),
+:	mFd(-1),
 	mUsbFs(NULL),
 	mContext(NULL),
 	mDevice(NULL),
@@ -145,7 +145,7 @@ int UVCCamera::connect(int vid, int pid, int fd, int busnum, int devaddr, const 
 			result = uvc_init2(&mContext, NULL, mUsbFs);
 //			libusb_set_debug(mContext->usb_ctx, LIBUSB_LOG_LEVEL_DEBUG);
 			if (UNLIKELY(result < 0)) {
-				LOGD("failed to init libuvc");
+				LOGE("failed to init libuvc: %d", result);
 				RETURN(result, int);
 			}
 		}
@@ -194,14 +194,17 @@ int UVCCamera::release() {
 	// カメラのclose処理
 	if (LIKELY(mDeviceHandle)) {
 		MARK("カメラがopenしていたら開放する");
-		// ステータスコールバックオブジェクトを破棄
-		SAFE_DELETE(mStatusCallback);
-		SAFE_DELETE(mButtonCallback);
 		// プレビューオブジェクトを破棄
 		SAFE_DELETE(mPreview);
 		// カメラをclose
+		// Close (which cancels the status transfer and waits for it) before deleting the
+		// status and button callbacks: they stay registered with the handle until then,
+		// and a status interrupt in between called into a deleted object.
 		uvc_close(mDeviceHandle);
 		mDeviceHandle = NULL;
+		// ステータスコールバックオブジェクトを破棄
+		SAFE_DELETE(mStatusCallback);
+		SAFE_DELETE(mButtonCallback);
 	}
 	if (LIKELY(mDevice)) {
 		MARK("カメラを開放");
@@ -211,8 +214,10 @@ int UVCCamera::release() {
 	// カメラ機能フラグをクリア
 	clearCameraParams();
 	if (mUsbFs) {
-		close(mFd);
-		mFd = 0;
+		// mFd is set only by a connect that opened the camera: a failed one left it
+		// unset, and closing it closed the process's fd 0
+		if (mFd >= 0) close(mFd);
+		mFd = -1;
 		free(mUsbFs);
 		mUsbFs = NULL;
 	}
@@ -224,6 +229,8 @@ int UVCCamera::setStatusCallback(JNIEnv *env, jobject status_callback_obj) {
 	int result = EXIT_FAILURE;
 	if (mStatusCallback) {
 		result = mStatusCallback->setCallback(env, status_callback_obj);
+	} else if (status_callback_obj) {
+		env->DeleteGlobalRef(status_callback_obj);	// the caller's new global ref has no owner
 	}
 	RETURN(result, int);
 }
@@ -233,6 +240,8 @@ int UVCCamera::setButtonCallback(JNIEnv *env, jobject button_callback_obj) {
 	int result = EXIT_FAILURE;
 	if (mButtonCallback) {
 		result = mButtonCallback->setCallback(env, button_callback_obj);
+	} else if (button_callback_obj) {
+		env->DeleteGlobalRef(button_callback_obj);	// the caller's new global ref has no owner
 	}
 	RETURN(result, int);
 }
@@ -269,6 +278,8 @@ int UVCCamera::setFrameCallback(JNIEnv *env, jobject frame_callback_obj, int pix
 	int result = EXIT_FAILURE;
 	if (mPreview) {
 		result = mPreview->setFrameCallback(env, frame_callback_obj, pixel_format);
+	} else if (frame_callback_obj) {
+		env->DeleteGlobalRef(frame_callback_obj);	// the caller's new global ref has no owner
 	}
 	RETURN(result, int);
 }
@@ -2045,7 +2056,7 @@ int UVCCamera::setPowerlineFrequency(int frequency) {
 		if (frequency < 0) {
 			uint8_t value;
 			ret = uvc_get_powerline_freqency(mDeviceHandle, &value, UVC_GET_DEF);
-			if LIKELY(ret)
+			if LIKELY(!ret)	// UVC_SUCCESS is 0: upstream tested ret, so set nothing on success
 				frequency = value;
 			else
 				RETURN(ret, int);
@@ -2111,7 +2122,11 @@ int UVCCamera::getZoom() {
 int UVCCamera::sendCommand(int command) {
 	ENTER();
 	int ret = UVC_ERROR_IO;
-	ret = internalSetCtrlValue(command, uvc_set_zoom_abs);
+	// as setZoom: without a zoom control (or once closed) there is nothing to send it to,
+	// and uvc_set_zoom_abs would dereference the missing input terminal
+	if (mDeviceHandle && (mCtrlSupports & CTRL_ZOOM_ABS)) {
+		ret = internalSetCtrlValue(command, uvc_set_zoom_abs);
+	}
 	RETURN(ret, int);
 }
 
