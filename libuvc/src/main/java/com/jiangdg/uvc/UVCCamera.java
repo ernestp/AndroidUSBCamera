@@ -168,8 +168,8 @@ public class UVCCamera {
     protected int mPowerlineFrequencyMin, mPowerlineFrequencyMax, mPowerlineFrequencyDef;
     protected int mMultiplierMin, mMultiplierMax, mMultiplierDef;
     protected int mMultiplierLimitMin, mMultiplierLimitMax, mMultiplierLimitDef;
-    protected int mAnaXLogWrapperVideoStandardMin, mAnaXLogWrapperVideoStandardMax, mAnaXLogWrapperVideoStandardDef;
-    protected int mAnaXLogWrapperVideoLockStateMin, mAnaXLogWrapperVideoLockStateMax, mAnaXLogWrapperVideoLockStateDef;
+    protected int mAnalogVideoStandardMin, mAnalogVideoStandardMax, mAnalogVideoStandardDef;
+    protected int mAnalogVideoLockStateMin, mAnalogVideoLockStateMax, mAnalogVideoLockStateDef;
     // until here
     /**
      * the sonctructor of this class should be call within the thread that has a looper
@@ -236,7 +236,7 @@ public class UVCCamera {
 	 * set status callback
 	 * @param callback
 	 */
-	public void setStatusCallback(final IStatusCallback callback) {
+	public synchronized void setStatusCallback(final IStatusCallback callback) {
 		if (mNativePtr != 0) {
 			nativeSetStatusCallback(mNativePtr, callback);
 		}
@@ -246,7 +246,7 @@ public class UVCCamera {
 	 * set button callback
 	 * @param callback
 	 */
-	public void setButtonCallback(final IButtonCallback callback) {
+	public synchronized void setButtonCallback(final IButtonCallback callback) {
 		if (mNativePtr != 0) {
 			nativeSetButtonCallback(mNativePtr, callback);
 		}
@@ -294,7 +294,7 @@ public class UVCCamera {
 		final List<Size> list = getSupportedSizeList();
 		for (final Size sz: list) {
 			if ((sz.width == mCurrentWidth)
-				|| (sz.height == mCurrentHeight)) {
+				&& (sz.height == mCurrentHeight)) {
 				result =sz;
 				break;
 			}
@@ -341,7 +341,7 @@ public class UVCCamera {
 	 * @param frameFormat either FRAME_FORMAT_YUYV(0) or FRAME_FORMAT_MJPEG(1)
 	 * @param bandwidthFactor
 	 */
-	public void setPreviewSize(final int width, final int height, final int min_fps, final int max_fps, final int frameFormat, final float bandwidthFactor) {
+	public synchronized void setPreviewSize(final int width, final int height, final int min_fps, final int max_fps, final int frameFormat, final float bandwidthFactor) {
 		if ((width == 0) || (height == 0))
 			throw new IllegalArgumentException("invalid preview size");
 		if (mNativePtr != 0) {
@@ -433,7 +433,7 @@ public class UVCCamera {
      * @param callback
      * @param pixelFormat
      */
-    public void setFrameCallback(final IFrameCallback callback, final int pixelFormat) {
+    public synchronized void setFrameCallback(final IFrameCallback callback, final int pixelFormat) {
     	if (mNativePtr != 0) {
         	nativeSetFrameCallback(mNativePtr, callback, pixelFormat);
     	}
@@ -878,17 +878,17 @@ public class UVCCamera {
 
 	public synchronized void resetHue() {
     	if (mNativePtr != 0) {
-    		nativeSetHue(mNativePtr, mSaturationDef);
+    		nativeSetHue(mNativePtr, mHueDef);
     	}
     }
 
 //================================================================================
-	public void setPowerlineFrequency(final int frequency) {
+	public synchronized void setPowerlineFrequency(final int frequency) {
     	if (mNativePtr != 0)
     		nativeSetPowerlineFrequency(mNativePtr, frequency);
     }
 
-	public int getPowerlineFrequency() {
+	public synchronized int getPowerlineFrequency() {
     	return nativeGetPowerlineFrequency(mNativePtr);
     }
 
@@ -1100,7 +1100,7 @@ public class UVCCamera {
 	 * start movie capturing(this should call while previewing)
 	 * @param surface
 	 */
-	public void startCapture(final Surface surface) {
+	public synchronized void startCapture(final Surface surface) {
 		if (mCtrlBlock != null && surface != null) {
 			nativeSetCaptureDisplay(mNativePtr, surface);
 		} else
@@ -1110,7 +1110,7 @@ public class UVCCamera {
 	/**
 	 * stop movie capturing
 	 */
-	public void stopCapture() {
+	public synchronized void stopCapture() {
 		if (mCtrlBlock != null) {
 			nativeSetCaptureDisplay(mNativePtr, null);
 		}
