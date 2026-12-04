@@ -68,6 +68,10 @@ uvc_frame_desc_t *uvc_find_frame_desc_stream(uvc_stream_handle_t *strmh,
 uvc_frame_desc_t *uvc_find_frame_desc(uvc_device_handle_t *devh,
 		uint16_t format_id, uint16_t frame_id);
 static void *_uvc_user_caller(void *arg);
+
+/** Probe and commit: a device that never answers would otherwise block for ever (0 is no
+ * timeout in libusb). 5 s is what Linux's uvcvideo allows a streaming control. */
+#define UVC_STREAM_CTRL_TIMEOUT_MILLIS 5000
 static void _uvc_populate_frame(uvc_stream_handle_t *strmh);
 
 struct format_table_entry {
@@ -219,7 +223,7 @@ uvc_error_t uvc_query_stream_ctrl(uvc_device_handle_t *devh,
 	err = libusb_control_transfer(devh->usb_devh,
 			req == UVC_SET_CUR ? 0x21 : 0xA1, req,
 			probe ? (UVC_VS_PROBE_CONTROL << 8) : (UVC_VS_COMMIT_CONTROL << 8),
-			ctrl->bInterfaceNumber, buf, len, 0);
+			ctrl->bInterfaceNumber, buf, len, UVC_STREAM_CTRL_TIMEOUT_MILLIS);
 
 	if (UNLIKELY(err <= 0)) {
 		// when libusb_control_transfer returned error or transfer bytes was zero.
@@ -629,38 +633,60 @@ static void _uvc_swap_buffers(uvc_stream_handle_t *strmh) {
 	strmh->bfh_err = 0;	// XXX
 }
 
-static void _uvc_delete_transfer(struct libusb_transfer *transfer) {
-	ENTER();
-
-//	MARK("");
-	uvc_stream_handle_t *strmh = transfer->user_data;
-	if (UNLIKELY(!strmh)) EXIT();		// XXX
+/** @internal
+ * Frees a transfer that libusb no longer owns and empties its slot.
+ * A submitted transfer is freed only here, from its own completion callback,
+ * so its buffer is never freed while the callback is still reading it.
+ * Must be called with strmh->cb_mutex held.
+ */
+static void _uvc_delete_transfer_locked(uvc_stream_handle_t *strmh, struct libusb_transfer *transfer) {
 	int i;
 
-	pthread_mutex_lock(&strmh->cb_mutex);	// XXX crash while calling uvc_stop_streaming
-	{
-		// Mark transfer as deleted.
-		for (i = 0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
-			if (strmh->transfers[i] == transfer) {
-				libusb_cancel_transfer(strmh->transfers[i]);	// XXX 20141112追加
-				UVC_DEBUG("Freeing transfer %d (%p)", i, transfer);
-				free(transfer->buffer);
-				// libusb_free_transfer(transfer);
-				strmh->transfers[i] = NULL;
-				break;
-			}
+	for (i = 0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
+		if (strmh->transfers[i] == transfer) {
+			strmh->transfers[i] = NULL;
+			strmh->transfer_bufs[i] = NULL;
+			break;
 		}
-		if (UNLIKELY(i == LIBUVC_NUM_TRANSFER_BUFS)) {
-			UVC_DEBUG("transfer %p not found; not freeing!", transfer);
-		}
-
-		pthread_cond_broadcast(&strmh->cb_cond);
 	}
-	pthread_mutex_unlock(&strmh->cb_mutex);
-	EXIT();
+	if (UNLIKELY(i == LIBUVC_NUM_TRANSFER_BUFS)) {
+		LOGW("transfer %p not found", transfer);
+	}
+	free(transfer->buffer);
+	transfer->buffer = NULL;
+	libusb_free_transfer(transfer);
+	pthread_cond_broadcast(&strmh->cb_cond);
+}
+
+/** @internal Number of transfers libusb still owns. Call with cb_mutex held. */
+static int _uvc_pending_transfers(uvc_stream_handle_t *strmh) {
+	int i, n = 0;
+	for (i = 0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
+		if (strmh->transfers[i]) n++;
+	}
+	return n;
+}
+
+/** @internal
+ * Frees transfers [from, LIBUVC_NUM_TRANSFER_BUFS) that were allocated but never
+ * submitted, so no callback will ever free them.
+ */
+static void _uvc_free_unsubmitted_transfers(uvc_stream_handle_t *strmh, int from) {
+	int i;
+	for (i = from; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
+		/* transfer_bufs[i] is transfers[i]->buffer once filled; libusb_free_transfer
+		 * does not free it (no LIBUSB_TRANSFER_FREE_BUFFER) */
+		free(strmh->transfer_bufs[i]);
+		libusb_free_transfer(strmh->transfers[i]);
+		strmh->transfers[i] = NULL;
+		strmh->transfer_bufs[i] = NULL;
+	}
 }
 
 #define USE_EOF
+
+/** How long uvc_stream_stop waits for cancelled transfers before giving up on them */
+#define UVC_STREAM_STOP_WAIT_SECONDS 5
 
 /** @internal
  * @brief Process a payload transfer
@@ -830,9 +856,8 @@ static inline void _uvc_process_payload_iso(uvc_stream_handle_t *strmh, struct l
 		if (UNLIKELY(pkt->status != 0)) {
 			MARK("bad packet:status=%d,actual_length=%d", pkt->status, pkt->actual_length);
 			strmh->bfh_err |= UVC_STREAM_ERR;
-			libusb_clear_halt(strmh->devh->usb_devh, strmh->stream_if->bEndpointAddress);
-//			uvc_vc_get_error_code(strmh->devh, &vc_error_code, UVC_GET_CUR);
-//			uvc_vs_get_error_code(strmh->devh, &vs_error_code, UVC_GET_CUR);
+			// no libusb_clear_halt: isochronous endpoints do not halt, and it would
+			// block the event thread
 			continue;
 		}
 
@@ -866,13 +891,15 @@ static inline void _uvc_process_payload_iso(uvc_stream_handle_t *strmh, struct l
 			}
 
 			if (LIKELY(check_header)) {
+				if (UNLIKELY(header_len < 2 || pkt->actual_length < header_len)) {
+					/* A header shorter than its two fixed bytes, or longer than the packet */
+					strmh->bfh_err |= UVC_STREAM_ERR;
+					continue;
+				}
 				header_info = pktbuf[1];
 				if (UNLIKELY(header_info & UVC_STREAM_ERR)) {
 //					strmh->bfh_err |= UVC_STREAM_ERR;
 					MARK("bad packet:status=0x%2x", header_info);
-					libusb_clear_halt(strmh->devh->usb_devh, strmh->stream_if->bEndpointAddress);
-//					uvc_vc_get_error_code(strmh->devh, &vc_error_code, UVC_GET_CUR);
-					uvc_vs_get_error_code(strmh->devh, &vs_error_code, UVC_GET_CUR);
 					continue;
 				}
 #ifdef USE_EOF
@@ -933,11 +960,14 @@ static inline void _uvc_process_payload_iso(uvc_stream_handle_t *strmh, struct l
 			// from "if (pkt->actual_length - header_len > 0)"
 			if (LIKELY(pkt->actual_length > header_len)) {
 				const size_t odd_bytes = pkt->actual_length - header_len;
-				assert(strmh->got_bytes + odd_bytes < strmh->size_buf);
-				assert(strmh->outbuf);
-				assert(pktbuf);
-				memcpy(strmh->outbuf + strmh->got_bytes, pktbuf + header_len, odd_bytes);
-				strmh->got_bytes += odd_bytes;
+				// A real bound, not an assert: release builds define NDEBUG, and a
+				// device that never ends a frame would otherwise write past outbuf.
+				if (LIKELY(strmh->outbuf && strmh->got_bytes + odd_bytes < strmh->size_buf)) {
+					memcpy(strmh->outbuf + strmh->got_bytes, pktbuf + header_len, odd_bytes);
+					strmh->got_bytes += odd_bytes;
+				} else {
+					strmh->bfh_err |= UVC_STREAM_ERR;
+				}
 			}
 #ifdef USE_EOF
 			if ((pktbuf[1] & UVC_STREAM_EOF) && strmh->got_bytes != 0) {
@@ -990,10 +1020,10 @@ static void _uvc_stream_callback(struct libusb_transfer *transfer) {
 		// pass through to following lines
 	case LIBUSB_TRANSFER_CANCELLED:
 	case LIBUSB_TRANSFER_ERROR:
-		libusb_clear_halt(strmh->devh->usb_devh, strmh->stream_if->bEndpointAddress);
-		UVC_DEBUG("not retrying transfer, status = %d", transfer->status);
-//		MARK("not retrying transfer, status = %d", transfer->status);
-//		_uvc_delete_transfer(transfer);
+		// No libusb_clear_halt here: it is a synchronous control transfer, and this
+		// runs on the event thread (on every cancelled transfer of every stop).
+		if (transfer->status != LIBUSB_TRANSFER_CANCELLED)
+			LOGW("not retrying transfer, status = %d", transfer->status);
 		resubmit = 0;
 		break;
 	case LIBUSB_TRANSFER_TIMED_OUT:
@@ -1004,13 +1034,20 @@ static void _uvc_stream_callback(struct libusb_transfer *transfer) {
 		break;
 	}
 
+	// Decide under cb_mutex: uvc_stream_stop clears running under the same lock and
+	// then cancels every transfer still in its slot, so a transfer resubmitted here is
+	// either cancelled by it or sees running == 0 on its next completion.
+	pthread_mutex_lock(&strmh->cb_mutex);
 	if (LIKELY(strmh->running && resubmit)) {
-		libusb_submit_transfer(transfer);
-	} else {
-		// XXX delete non-reusing transfer
-		// real implementation of deleting transfer moves to _uvc_delete_transfer
-		_uvc_delete_transfer(transfer);
+		const int r = libusb_submit_transfer(transfer);
+		if (LIKELY(!r)) {
+			pthread_mutex_unlock(&strmh->cb_mutex);
+			return;
+		}
+		LOGW("libusb_submit_transfer failed: %d", r);
 	}
+	_uvc_delete_transfer_locked(strmh, transfer);
+	pthread_mutex_unlock(&strmh->cb_mutex);
 }
 
 #if 0
@@ -1432,7 +1469,12 @@ uvc_error_t uvc_stream_start_bandwidth(uvc_stream_handle_t *strmh,
 
 	// Get the interface that provides the chosen format and frame configuration
 	interface_id = strmh->stream_if->bInterfaceNumber;
-	interface = &strmh->devh->info->config->interface[interface_id];
+	interface = uvc_find_interface(strmh->devh->info->config, interface_id);
+	if (UNLIKELY(!interface)) {
+		ret = UVC_ERROR_INVALID_DEVICE;
+		LOGE("no interface %d", interface_id);
+		goto fail;
+	}
 
 	/* A VS interface uses isochronous transfers if it has multiple altsettings.
 	 * (UVC 1.5: 2.4.3. VideoStreaming Interface, on page 19) */
@@ -1556,6 +1598,12 @@ uvc_error_t uvc_stream_start_bandwidth(uvc_stream_handle_t *strmh,
 			transfer = libusb_alloc_transfer(packets_per_transfer);
 			strmh->transfers[transfer_id] = transfer;
 			strmh->transfer_bufs[transfer_id] = malloc(total_transfer_size);
+			if (UNLIKELY(!transfer || !strmh->transfer_bufs[transfer_id])) {
+				LOGE("no memory for transfer %d (%zu bytes)", transfer_id, total_transfer_size);
+				ret = UVC_ERROR_NO_MEM;
+				_uvc_free_unsubmitted_transfers(strmh, 0);
+				goto fail;
+			}
 
 			libusb_fill_iso_transfer(transfer, strmh->devh->usb_devh,
 				format_desc->parent->bEndpointAddress,
@@ -1567,11 +1615,25 @@ uvc_error_t uvc_stream_start_bandwidth(uvc_stream_handle_t *strmh,
 		}
 	} else {
 		MARK("bulk transfer mode");
+		/* The payload size is the device's answer to the probe: refuse what cannot be a
+		 * transfer size rather than malloc(0) or an enormous allocation. */
+		if (UNLIKELY(!strmh->cur_ctrl.dwMaxPayloadTransferSize
+				|| strmh->cur_ctrl.dwMaxPayloadTransferSize > LIBUVC_XFER_BUF_SIZE)) {
+			LOGE("unusable dwMaxPayloadTransferSize %u", strmh->cur_ctrl.dwMaxPayloadTransferSize);
+			ret = UVC_ERROR_INVALID_MODE;
+			goto fail;
+		}
 		/** prepare for bulk transfer */
 		for (transfer_id = 0; transfer_id < LIBUVC_NUM_TRANSFER_BUFS; ++transfer_id) {
 			transfer = libusb_alloc_transfer(0);
 			strmh->transfers[transfer_id] = transfer;
 			strmh->transfer_bufs[transfer_id] = malloc(strmh->cur_ctrl.dwMaxPayloadTransferSize);
+			if (UNLIKELY(!transfer || !strmh->transfer_bufs[transfer_id])) {
+				LOGE("no memory for transfer %d", transfer_id);
+				ret = UVC_ERROR_NO_MEM;
+				_uvc_free_unsubmitted_transfers(strmh, 0);
+				goto fail;
+			}
 			libusb_fill_bulk_transfer(transfer, strmh->devh->usb_devh,
 				format_desc->parent->bEndpointAddress,
 				strmh->transfer_bufs[transfer_id],
@@ -1588,20 +1650,31 @@ uvc_error_t uvc_stream_start_bandwidth(uvc_stream_handle_t *strmh,
 	 */
 	MARK("create callback thread");
 	if LIKELY(cb) {
-		pthread_create(&strmh->cb_thread, NULL, _uvc_user_caller, (void*) strmh);
+		if (UNLIKELY(pthread_create(&strmh->cb_thread, NULL, _uvc_user_caller, (void*) strmh))) {
+			LOGE("could not create the callback thread");
+			ret = UVC_ERROR_OTHER;
+			_uvc_free_unsubmitted_transfers(strmh, 0);
+			goto fail;
+		}
+		strmh->cb_thread_started = 1;
 	}
 	MARK("submit transfers");
 	for (transfer_id = 0; transfer_id < LIBUVC_NUM_TRANSFER_BUFS; transfer_id++) {
 		ret = libusb_submit_transfer(strmh->transfers[transfer_id]);
 		if (UNLIKELY(ret != UVC_SUCCESS)) {
-			UVC_DEBUG("libusb_submit_transfer failed");
+			LOGE("libusb_submit_transfer %d failed: %d", transfer_id, ret);
 			break;
 		}
 	}
 
 	if (UNLIKELY(ret != UVC_SUCCESS)) {
-		/** @todo clean up transfers and memory */
-		goto fail;
+		/* Transfers [0, transfer_id) are with libusb and are freed by their callbacks;
+		 * the rest never will be. uvc_stream_stop cancels and waits for the first and
+		 * joins the callback thread. */
+		_uvc_free_unsubmitted_transfers(strmh, transfer_id);
+		uvc_stream_stop(strmh);
+		UVC_EXIT(ret);
+		return ret;
 	}
 
 	UVC_EXIT(ret);
@@ -1802,79 +1875,61 @@ void uvc_stop_streaming(uvc_device_handle_t *devh) {
  */
 uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh) {
 
-	int i;
+	int i, pending, waited;
+	struct timespec deadline;
 	ENTER();
 
 	if (!strmh) RETURN(UVC_SUCCESS, uvc_error_t);
 
-	if (UNLIKELY(!strmh->running)) {
-		UVC_EXIT(UVC_ERROR_INVALID_PARAM);
+	pthread_mutex_lock(&strmh->cb_mutex);
+	pending = _uvc_pending_transfers(strmh);
+	/* `running` alone does not say there is nothing to stop: a transfer that saw the
+	 * device go away clears it, and its stream still has a callback thread to join
+	 * and transfers in flight. */
+	if (UNLIKELY(!strmh->running && !pending && !strmh->cb_thread_started)) {
+		pthread_mutex_unlock(&strmh->cb_mutex);
 		RETURN(UVC_ERROR_INVALID_PARAM, uvc_error_t);
 	}
 
 	strmh->running = 0;
 
-	pthread_mutex_lock(&strmh->cb_mutex);
-	{
+	/* Cancel every transfer libusb still owns, and wait for each one's callback to
+	 * free it (_uvc_stream_callback, which sees running == 0). A cancel that answers
+	 * NOT_FOUND names a transfer whose callback is running now; it frees itself. The
+	 * buffers are never freed here: a callback may be reading them. */
+	for (waited = 0; pending; ) {
 		for (i = 0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
 			if (strmh->transfers[i]) {
-				int res = libusb_cancel_transfer(strmh->transfers[i]);
-				if ((res < 0) && (res != LIBUSB_ERROR_NOT_FOUND)) {
-					UVC_DEBUG("libusb_cancel_transfer failed");
-					// XXX originally freed buffers and transfer here
-					// but this could lead to crash in _uvc_callback
-					// therefore we comment out these lines
-					// and free these objects in _uvc_iso_callback when strmh->running is false
-/*					free(strmh->transfers[i]->buffer);
-					libusb_free_transfer(strmh->transfers[i]);
-					strmh->transfers[i] = NULL; */
-				}
-				if (res == LIBUSB_ERROR_NOT_FOUND && strmh->transfers[i] != NULL) {
-                    free(strmh->transfers[i]->buffer);
-                    // libusb_free_transfer(strmh->transfers[i]);
-                    strmh->transfers[i] = NULL;
-                }
+				const int res = libusb_cancel_transfer(strmh->transfers[i]);
+				if (UNLIKELY(res < 0 && res != LIBUSB_ERROR_NOT_FOUND))
+					LOGW("libusb_cancel_transfer %d failed: %d", i, res);
 			}
 		}
-
-		/* Wait for transfers to complete/cancel */
-		for (; 1 ;) {
-			for (i = 0; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
-				if (strmh->transfers[i] != NULL)
-					break;
-			}
-			if (i == LIBUVC_NUM_TRANSFER_BUFS)
-				break;
-
-             ts.tv_sec = 0;
-             ts.tv_nsec = 0;
-
-#if _POSIX_TIMERS > 0
-             clock_gettime(CLOCK_REALTIME, &ts);
-#else
-             gettimeofday(&tv, NULL);
-             ts.tv_sec = tv.tv_sec;
-             ts.tv_nsec = tv.tv_usec * 1000;
-#endif
-             ts.tv_sec += 1;
-             ts.tv_nsec += 0;
-			if (pthread_cond_timedwait(&strmh->cb_cond, &strmh->cb_mutex, &ts) == ETIMEDOUT) {
-                break;
-			}
-		}
-		// Kick the user thread awake
-		pthread_cond_broadcast(&strmh->cb_cond);
+		if (waited >= UVC_STREAM_STOP_WAIT_SECONDS)
+			break;
+		clock_gettime(CLOCK_REALTIME, &deadline);
+		deadline.tv_sec += 1;
+		if (pthread_cond_timedwait(&strmh->cb_cond, &strmh->cb_mutex, &deadline) == ETIMEDOUT)
+			waited++;
+		pending = _uvc_pending_transfers(strmh);
 	}
+	if (UNLIKELY(pending)) {
+		LOGE("%d transfers still in flight after %d s; the stream will be leaked, not freed",
+			pending, UVC_STREAM_STOP_WAIT_SECONDS);
+	}
+	// Kick the user thread awake
+	pthread_cond_broadcast(&strmh->cb_cond);
 	pthread_mutex_unlock(&strmh->cb_mutex);
 
 	/** @todo stop the actual stream, camera side? */
 
-	if (strmh->user_cb) {
-		/* wait for the thread to stop (triggered by LIBUSB_TRANSFER_CANCELLED transfer) */
+	if (strmh->cb_thread_started) {
+		/* wait for the thread to stop: it leaves its loop once running is 0 */
 		pthread_join(strmh->cb_thread, NULL);
+		strmh->cb_thread_started = 0;
 	}
 
-	RETURN(UVC_SUCCESS, uvc_error_t);
+	RETURN(pending ? UVC_ERROR_BUSY : UVC_SUCCESS, uvc_error_t);
 }
 
 /** @brief Close stream.
@@ -1889,10 +1944,18 @@ void uvc_stream_close(uvc_stream_handle_t *strmh) {
 
 	if (!strmh) { UVC_EXIT_VOID() };
 
-	if (strmh->running)
+	if (strmh->running || strmh->cb_thread_started || _uvc_pending_transfers(strmh))
 		uvc_stream_stop(strmh);
 
 	uvc_release_if(strmh->devh, strmh->stream_if->bInterfaceNumber);
+
+	if (UNLIKELY(_uvc_pending_transfers(strmh))) {
+		/* A transfer libusb never completed still points at this handle and its
+		 * buffers: leak them rather than free them under it. */
+		LOGE("stream %p leaked: transfers never completed", strmh);
+		DL_DELETE(strmh->devh->streams, strmh);
+		UVC_EXIT_VOID();
+	}
 
 	if (strmh->frame.data) {
 		free(strmh->frame.data);
