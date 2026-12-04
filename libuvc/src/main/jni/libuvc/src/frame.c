@@ -81,11 +81,10 @@ uvc_frame_t *uvc_allocate_frame(size_t data_bytes) {
 	if (UNLIKELY(!frame))
 		return NULL;
 
-#ifndef __ANDROID__
-	// XXX in many case, it is not neccesary to clear because all fields are set before use
-	// therefore we remove this to improve performace, but be care not to forget to set fields before use
-	memset(frame, 0, sizeof(*frame));	// bzero(frame, sizeof(*frame)); // bzero is deprecated
-#endif
+	// Always cleared: skipping it on Android left data, data_bytes, step and
+	// library_owns_data garbage for a frame allocated with zero bytes, and
+	// uvc_ensure_frame_size then realloc'd that garbage pointer.
+	memset(frame, 0, sizeof(*frame));
 //	frame->library_owns_data = 1;	// XXX moved to lower
 
 	if (LIKELY(data_bytes > 0)) {
@@ -147,13 +146,12 @@ uvc_error_t uvc_duplicate_frame(uvc_frame_t *in, uvc_frame_t *out) {
 		register void *ip = in->data;
 		register void *op = out->data;
 		int h;
-		for (h = 0; h < hh; h += 4) {
-			memcpy(op, ip, rowbytes);
-			ip += istep; op += ostep;
-			memcpy(op, ip, rowbytes);
-			ip += istep; op += ostep;
-			memcpy(op, ip, rowbytes);
-			ip += istep; op += ostep;
+		/* One row at a time, and no more rows than either buffer holds: copying four rows
+		 * a pass wrote up to three rows past out when the height is not a multiple of 4. */
+		int rows = hh;
+		if (rows > (int)(in->actual_bytes / istep)) rows = in->actual_bytes / istep;
+		if (rows > (int)(out->data_bytes / ostep)) rows = out->data_bytes / ostep;
+		for (h = 0; h < rows; h++) {
 			memcpy(op, ip, rowbytes);
 			ip += istep; op += ostep;
 		}
@@ -1167,24 +1165,21 @@ uvc_error_t uvc_yuyv2yuv420SP(uvc_frame_t *in, uvc_frame_t *out) {
 	const uint32_t hh = src_height < dest_height ? src_height : dest_height;
 	uint8_t *uv = dest + dest_width * dest_height;
 	int h, w;
-	for (h = 0; h < hh - 1; h += 2) {
+	/* Two pixels (one YUYV macropixel) a step: four a step wrote two bytes of chroma
+	 * per row pair past the buffer when the width is not a multiple of 4. hh is
+	 * unsigned, so hh - 1 wrapped for a zero height. */
+	for (h = 0; h + 1 < (int)hh; h += 2) {
 		uint8_t *y0 = dest + width * h;
 		uint8_t *y1 = y0 + width;
 		const uint8_t *yuv = src + src_width * h;
-		for (w = 0; w < width; w += 4) {
+		for (w = 0; w + 1 < width; w += 2) {
 			*(y0++) = yuv[0];	// y
 			*(y0++) = yuv[2];	// y'
-			*(y0++) = yuv[4];	// y''
-			*(y0++) = yuv[6];	// y'''
 			*(uv++) = yuv[1];	// u
 			*(uv++) = yuv[3];	// v
-			*(uv++) = yuv[5];	// u
-			*(uv++) = yuv[7];	// v
-			*(y1++) = yuv[src_width+0];	// y on next low
-			*(y1++) = yuv[src_width+2];	// y' on next low
-			*(y1++) = yuv[src_width+4];	// y''  on next low
-			*(y1++) = yuv[src_width+6];	// y'''  on next low
-			yuv += 8;	// (1pixel=2bytes)x4pixels=8bytes
+			*(y1++) = yuv[src_width+0];	// y on next row
+			*(y1++) = yuv[src_width+2];	// y' on next row
+			yuv += 4;	// (1pixel=2bytes)x2pixels=4bytes
 		}
 	}
 	
@@ -1212,24 +1207,21 @@ uvc_error_t uvc_yuyv2iyuv420SP(uvc_frame_t *in, uvc_frame_t *out) {
 	const uint32_t hh = src_height < dest_height ? src_height : dest_height;
 	uint8_t *uv = dest + dest_width * dest_height;
 	int h, w;
-	for (h = 0; h < hh - 1; h += 2) {
+	/* Two pixels (one YUYV macropixel) a step: four a step wrote two bytes of chroma
+	 * per row pair past the buffer when the width is not a multiple of 4. hh is
+	 * unsigned, so hh - 1 wrapped for a zero height. */
+	for (h = 0; h + 1 < (int)hh; h += 2) {
 		uint8_t *y0 = dest + width * h;
 		uint8_t *y1 = y0 + width;
 		const uint8_t *yuv = src + src_width * h;
-		for (w = 0; w < width; w += 4) {
+		for (w = 0; w + 1 < width; w += 2) {
 			*(y0++) = yuv[0];	// y
 			*(y0++) = yuv[2];	// y'
-			*(y0++) = yuv[4];	// y''
-			*(y0++) = yuv[6];	// y'''
 			*(uv++) = yuv[3];	// v
 			*(uv++) = yuv[1];	// u
-			*(uv++) = yuv[7];	// v
-			*(uv++) = yuv[5];	// u
-			*(y1++) = yuv[src_width+0];	// y on next low
-			*(y1++) = yuv[src_width+2];	// y' on next low
-			*(y1++) = yuv[src_width+4];	// y''  on next low
-			*(y1++) = yuv[src_width+6];	// y'''  on next low
-			yuv += 8;	// (1pixel=2bytes)x4pixels=8bytes
+			*(y1++) = yuv[src_width+0];	// y on next row
+			*(y1++) = yuv[src_width+2];	// y' on next row
+			yuv += 4;	// (1pixel=2bytes)x2pixels=4bytes
 		}
 	}
 	
