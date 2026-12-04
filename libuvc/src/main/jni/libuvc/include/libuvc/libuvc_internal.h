@@ -274,6 +274,8 @@ struct uvc_stream_handle {
   pthread_mutex_t cb_mutex;
   pthread_cond_t cb_cond;
   pthread_t cb_thread;
+  /** cb_thread was created and has not been joined yet */
+  uint8_t cb_thread_started;
   uint32_t last_polled_seq;
   uvc_frame_callback_t *user_cb;
   void *user_ptr;
@@ -294,6 +296,10 @@ struct uvc_device_handle {
   libusb_device_handle *usb_devh;
   struct uvc_device_info *info;
   struct libusb_transfer *status_xfer;
+  /** status_xfer is with libusb (under status_mutex) */
+  uint8_t status_xfer_active;
+  /** uvc_close has begun: status_xfer is not resubmitted (under status_mutex) */
+  uint8_t closing;
   pthread_mutex_t status_mutex;	// XXX saki
   uint8_t status_buf[32];
   /** Function to call when we receive status updates from the camera */
@@ -321,6 +327,8 @@ struct uvc_context {
   uint8_t kill_handler_thread;
 };
 
+const struct libusb_interface *uvc_find_interface(
+		const struct libusb_config_descriptor *config, int number);
 uvc_error_t uvc_query_stream_ctrl(
     uvc_device_handle_t *devh,
     uvc_stream_ctrl_t *ctrl,
