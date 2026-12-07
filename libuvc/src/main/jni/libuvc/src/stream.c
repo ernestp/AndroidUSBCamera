@@ -634,7 +634,15 @@ static void _uvc_swap_buffers(uvc_stream_handle_t *strmh) {
 }
 
 /** @internal
- * Frees a transfer that libusb no longer owns and empties its slot.
+ * The transfer structs themselves are never freed, only their buffers, as upstream
+ * did (its libusb_free_transfer calls are commented out): the bundled libusb's
+ * libusb_free_transfer writes transfer->user_data after freeing the struct, a write
+ * to freed heap on every call. A stop leaks LIBUVC_NUM_TRANSFER_BUFS structs.
+ */
+#define _uvc_forget_transfer(transfer) ((void)(transfer))
+
+/** @internal
+ * Frees the buffer of a transfer that libusb no longer owns and empties its slot.
  * A submitted transfer is freed only here, from its own completion callback,
  * so its buffer is never freed while the callback is still reading it.
  * Must be called with strmh->cb_mutex held.
@@ -654,7 +662,7 @@ static void _uvc_delete_transfer_locked(uvc_stream_handle_t *strmh, struct libus
 	}
 	free(transfer->buffer);
 	transfer->buffer = NULL;
-	libusb_free_transfer(transfer);
+	_uvc_forget_transfer(transfer);
 	pthread_cond_broadcast(&strmh->cb_cond);
 }
 
@@ -668,16 +676,15 @@ static int _uvc_pending_transfers(uvc_stream_handle_t *strmh) {
 }
 
 /** @internal
- * Frees transfers [from, LIBUVC_NUM_TRANSFER_BUFS) that were allocated but never
+ * Frees the buffers of transfers [from, LIBUVC_NUM_TRANSFER_BUFS) allocated but never
  * submitted, so no callback will ever free them.
  */
 static void _uvc_free_unsubmitted_transfers(uvc_stream_handle_t *strmh, int from) {
 	int i;
 	for (i = from; i < LIBUVC_NUM_TRANSFER_BUFS; i++) {
-		/* transfer_bufs[i] is transfers[i]->buffer once filled; libusb_free_transfer
-		 * does not free it (no LIBUSB_TRANSFER_FREE_BUFFER) */
+		/* transfer_bufs[i] is transfers[i]->buffer once filled */
 		free(strmh->transfer_bufs[i]);
-		libusb_free_transfer(strmh->transfers[i]);
+		_uvc_forget_transfer(strmh->transfers[i]);
 		strmh->transfers[i] = NULL;
 		strmh->transfer_bufs[i] = NULL;
 	}
@@ -1942,7 +1949,7 @@ uvc_error_t uvc_stream_stop(uvc_stream_handle_t *strmh) {
 void uvc_stream_close(uvc_stream_handle_t *strmh) {
 	UVC_ENTER();
 
-	if (!strmh) { UVC_EXIT_VOID() };
+	if (!strmh) { UVC_EXIT_VOID(); return; }
 
 	if (strmh->running || strmh->cb_thread_started || _uvc_pending_transfers(strmh))
 		uvc_stream_stop(strmh);
@@ -1955,6 +1962,7 @@ void uvc_stream_close(uvc_stream_handle_t *strmh) {
 		LOGE("stream %p leaked: transfers never completed", strmh);
 		DL_DELETE(strmh->devh->streams, strmh);
 		UVC_EXIT_VOID();
+		return;	/* UVC_EXIT_VOID only logs */
 	}
 
 	if (strmh->frame.data) {
