@@ -52,6 +52,9 @@ int UVCStatusCallback::setCallback(JNIEnv *env, jobject status_callback_obj) {
 					mStatusCallbackObj = status_callback_obj = NULL;
 				}
 			}
+		} else if (status_callback_obj) {
+			// already held: the caller made a new global ref for the same object
+			env->DeleteGlobalRef(status_callback_obj);
 		}
 	}
 	pthread_mutex_unlock(&status_mutex);

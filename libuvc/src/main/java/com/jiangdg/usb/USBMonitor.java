@@ -119,6 +119,8 @@ public final class USBMonitor {
 	private OnDeviceConnectListener mOnDeviceConnectListener;
 	private PendingIntent mPermissionIntent = null;
 	private List<DeviceFilter> mDeviceFilters = new ArrayList<DeviceFilter>();
+	/** String descriptor reads: 0 waits for ever, and they run on the monitor's thread */
+	private static final int STRING_TIMEOUT_MS = 1000;
 
 	/**
 	 * コールバックをワーカースレッドで呼び出すためのハンドラー
@@ -174,8 +176,9 @@ public final class USBMonitor {
 						", VendorId=" + device.getVendorId() + 
 						", ProductId=" + device.getProductId());
 
-					// Check if the device matches our filters
-					if (hasPermission(device)) {
+					if (!matchesFilters(device)) {
+						XLogWrapper.i(TAG, "onReceive: attached device matches no filter, ignored");
+					} else if (hasPermission(device)) {
 						XLogWrapper.i(TAG, "onReceive: Already have permission for attached device, processing connection");
 						processConnect(device);
 					} else {
@@ -329,20 +332,17 @@ public final class USBMonitor {
 		XLogWrapper.i(TAG, "register: creating permission intent");
 		Intent intent = new Intent(ACTION_USB_PERMISSION);
 		intent.setPackage(context.getPackageName());
-		intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-		XLogWrapper.i(TAG, "register: added FLAG_ACTIVITY_SINGLE_TOP and FLAG_ACTIVITY_CLEAR_TOP to intent");
 		
 		// Create PendingIntent with appropriate flags based on Android version
 		try {
 			int flags = PendingIntent.FLAG_UPDATE_CURRENT; // Always update existing intents
 			
-			if (Build.VERSION.SDK_INT >= 34) {
-				// Android 14+ requires IMMUTABLE flag for security
-				XLogWrapper.i(TAG, "register: Android 14+ detected, using FLAG_IMMUTABLE");
-				flags |= PendingIntent.FLAG_IMMUTABLE;
-			} else if (Build.VERSION.SDK_INT >= 31) {
-				// Android 12+ requires explicit package name and MUTABLE flag
-				XLogWrapper.i(TAG, "register: Android 12+ detected, using FLAG_MUTABLE");
+			if (Build.VERSION.SDK_INT >= 31) {
+				// Mutable on every version that asks: UsbManager returns the device and the
+				// answer by filling them into this intent, and an immutable one drops them
+				// (the receiver then saw "USB_PERMISSION with null device" on Android 14+).
+				// Android 14 forbids a mutable PendingIntent only for an implicit intent;
+				// setPackage above makes this one explicit.
 				flags |= PendingIntent.FLAG_MUTABLE;
 			}
 			
@@ -506,6 +506,26 @@ public final class USBMonitor {
 	 * @return
 	 * @throws IllegalStateException
 	 */
+	private boolean matchesFilters(final UsbDevice device) {
+		return matchesFilters(device, mDeviceFilters);
+	}
+
+	/**
+	 * Whether the first filter that matches the device includes it; every device when
+	 * there are no filters. A filter matches by DeviceFilter#matches alone: matching any
+	 * device whose subclass equals the filter's, as getDeviceList did, took in nearly
+	 * every device (most report device subclass 0).
+	 */
+	private static boolean matchesFilters(final UsbDevice device, final List<DeviceFilter> filters) {
+		if ((filters == null) || filters.isEmpty()) return true;
+		for (final DeviceFilter filter: filters) {
+			if ((filter != null) && filter.matches(device)) {
+				return !filter.isExclude;
+			}
+		}
+		return false;
+	}
+
 	public List<UsbDevice> getDeviceList() throws IllegalStateException {
 		if (destroyed) throw new IllegalStateException("already destroyed");
 		return getDeviceList(mDeviceFilters);
@@ -527,15 +547,8 @@ public final class USBMonitor {
 				result.addAll(deviceList.values());
 			} else {
 				for (final UsbDevice device: deviceList.values() ) {
-					// match devices
-					for (final DeviceFilter filter: filters) {
-						if ((filter != null) && filter.matches(device) || (filter != null && filter.mSubclass == device.getDeviceSubclass())) {
-							// when filter matches
-							if (!filter.isExclude) {
-								result.add(device);
-							}
-							break;
-						}
+					if (matchesFilters(device, filters)) {
+						result.add(device);
 					}
 				}
 			}
@@ -1350,7 +1363,7 @@ public final class USBMonitor {
 			int ret = connection.controlTransfer(
 				USB_REQ_STANDARD_DEVICE_GET, // USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE
 				USB_REQ_GET_DESCRIPTOR,
-				(USB_DT_STRING << 8) | id, languages[i], work, 256, 0);
+				(USB_DT_STRING << 8) | id, languages[i], work, 256, STRING_TIMEOUT_MS);
 			if ((ret > 2) && (work[0] == ret) && (work[1] == USB_DT_STRING)) {
 				// skip first two bytes(bLength & bDescriptorType), and copy the rest to the string
 				try {
@@ -1433,7 +1446,7 @@ public final class USBMonitor {
 					int result = connection.controlTransfer(
 						USB_REQ_STANDARD_DEVICE_GET, // USB_DIR_IN | USB_TYPE_STANDARD | USB_RECIP_DEVICE
 	    				USB_REQ_GET_DESCRIPTOR,
-	    				(USB_DT_STRING << 8) | 0, 0, languages, 256, 0);
+	    				(USB_DT_STRING << 8) | 0, 0, languages, 256, STRING_TIMEOUT_MS);
 					if (result > 0) {
 	        			languageCount = (result - 2) / 2;
 					}
@@ -1860,7 +1873,10 @@ public final class USBMonitor {
 				mConnection.close();
 				mConnection = null;
 				final USBMonitor monitor = mWeakMonitor.get();
-				if (monitor != null) {
+				// Only the block the monitor holds speaks for the device: closing a clone
+				// (UVCCamera#close closes its own) removed the original from the map
+				// without closing it, and told listeners the device was gone.
+				if (monitor != null && monitor.mCtrlBlocks.get(getDevice()) == this) {
 					if (monitor.mOnDeviceConnectListener != null) {
 						monitor.mOnDeviceConnectListener.onDisconnect(mWeakDevice.get(), UsbControlBlock.this);
 					}

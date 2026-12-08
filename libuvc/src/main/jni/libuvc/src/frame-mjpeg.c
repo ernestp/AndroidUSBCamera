@@ -46,6 +46,15 @@
 
 extern uvc_error_t uvc_ensure_frame_size(uvc_frame_t *frame, size_t need_bytes);
 
+// The largest side a decoded frame may have. A frame's size is the UVC mode's, which the
+// device lists (16 bits a side), and each decoder below sizes its output as
+// width * height * bytes-per-pixel in 32 bits: a device listing 65500x32792 wraps that to a
+// small buffer the rows are then written past. 8192 a side keeps the product at most 2^28
+// at four bytes a pixel, on every ABI.
+#define UVC_MAX_FRAME_SIDE 8192
+#define UVC_FRAME_TOO_LARGE(frame) \
+	((frame)->width > UVC_MAX_FRAME_SIDE || (frame)->height > UVC_MAX_FRAME_SIDE)
+
 struct error_mgr {
 	struct jpeg_error_mgr super;
 	jmp_buf jmp;
@@ -168,9 +177,10 @@ uvc_error_t uvc_mjpeg2rgb(uvc_frame_t *in, uvc_frame_t *out) {
 	struct jpeg_decompress_struct dinfo;
 	struct error_mgr jerr;
 	size_t lines_read;
-	// local copy
-	uint8_t *data = out->data;
-	const int out_step = out->step;
+	// local copies, taken once the buffer is sized and its step set below (reading them
+	// here, before uvc_ensure_frame_size, kept a pointer the realloc could free)
+	uint8_t *data;
+	int out_step;
 
 	int num_scanlines, i;
 	lines_read = 0;
@@ -180,6 +190,8 @@ uvc_error_t uvc_mjpeg2rgb(uvc_frame_t *in, uvc_frame_t *out) {
 	if (UNLIKELY(in->frame_format != UVC_FRAME_FORMAT_MJPEG))
 		return UVC_ERROR_INVALID_PARAM;
 
+	if (UNLIKELY(UVC_FRAME_TOO_LARGE(in)))	// see UVC_MAX_FRAME_SIDE
+		return UVC_ERROR_INVALID_PARAM;
 	if (uvc_ensure_frame_size(out, in->width * in->height * 3) < 0)
 		return UVC_ERROR_NO_MEM;
 
@@ -190,6 +202,8 @@ uvc_error_t uvc_mjpeg2rgb(uvc_frame_t *in, uvc_frame_t *out) {
 	out->sequence = in->sequence;
 	out->capture_time = in->capture_time;
 	out->source = in->source;
+	data = out->data;	// read after sizing
+	out_step = out->step;
 
 	dinfo.err = jpeg_std_error(&jerr.super);
 	jerr.super.error_exit = _error_exit;
@@ -211,6 +225,14 @@ uvc_error_t uvc_mjpeg2rgb(uvc_frame_t *in, uvc_frame_t *out) {
 	dinfo.dct_method = JDCT_IFAST;
 
 	jpeg_start_decompress(&dinfo);
+	// The frame's own JPEG header, not the UVC mode, decides
+	// what jpeg_read_scanlines writes: refuse a picture that is not the
+	// mode's size and channel count instead of writing past the out buffer.
+	if (UNLIKELY(dinfo.output_width != out->width
+			|| dinfo.output_height != out->height
+			|| dinfo.output_components != 3)) {
+		goto fail;
+	}
 
 	if (LIKELY(dinfo.output_height == out->height)) {
 		for (; dinfo.output_scanline < dinfo.output_height ;) {
@@ -250,6 +272,8 @@ uvc_error_t uvc_mjpeg2bgr(uvc_frame_t *in, uvc_frame_t *out) {
 	if (UNLIKELY(in->frame_format != UVC_FRAME_FORMAT_MJPEG))
 		return UVC_ERROR_INVALID_PARAM;
 
+	if (UNLIKELY(UVC_FRAME_TOO_LARGE(in)))	// see UVC_MAX_FRAME_SIDE
+		return UVC_ERROR_INVALID_PARAM;
 	if (uvc_ensure_frame_size(out, in->width * in->height * 3) < 0)
 		return UVC_ERROR_NO_MEM;
 
@@ -281,6 +305,14 @@ uvc_error_t uvc_mjpeg2bgr(uvc_frame_t *in, uvc_frame_t *out) {
 	dinfo.dct_method = JDCT_IFAST;
 
 	jpeg_start_decompress(&dinfo);
+	// The frame's own JPEG header, not the UVC mode, decides
+	// what jpeg_read_scanlines writes: refuse a picture that is not the
+	// mode's size and channel count instead of writing past the out buffer.
+	if (UNLIKELY(dinfo.output_width != out->width
+			|| dinfo.output_height != out->height
+			|| dinfo.output_components != 3)) {
+		goto fail;
+	}
 
 	// local copy
 	uint8_t *data = out->data;
@@ -324,6 +356,8 @@ uvc_error_t uvc_mjpeg2rgb565(uvc_frame_t *in, uvc_frame_t *out) {
 	if (UNLIKELY(in->frame_format != UVC_FRAME_FORMAT_MJPEG))
 		return UVC_ERROR_INVALID_PARAM;
 
+	if (UNLIKELY(UVC_FRAME_TOO_LARGE(in)))	// see UVC_MAX_FRAME_SIDE
+		return UVC_ERROR_INVALID_PARAM;
 	if (uvc_ensure_frame_size(out, in->width * in->height * 2) < 0)
 		return UVC_ERROR_NO_MEM;
 
@@ -355,6 +389,14 @@ uvc_error_t uvc_mjpeg2rgb565(uvc_frame_t *in, uvc_frame_t *out) {
 	dinfo.dct_method = JDCT_IFAST;
 
 	jpeg_start_decompress(&dinfo);
+	// The frame's own JPEG header, not the UVC mode, decides
+	// what jpeg_read_scanlines writes: refuse a picture that is not the
+	// mode's size and channel count instead of writing past the out buffer.
+	if (UNLIKELY(dinfo.output_width != out->width
+			|| dinfo.output_height != out->height
+			|| dinfo.output_components != 3)) {
+		goto fail;
+	}
 
 	// local copy
 	uint8_t *data = out->data;
@@ -389,9 +431,10 @@ uvc_error_t uvc_mjpeg2rgbx(uvc_frame_t *in, uvc_frame_t *out) {
 	struct jpeg_decompress_struct dinfo;
 	struct error_mgr jerr;
 	size_t lines_read;
-	// local copy
-	uint8_t *data = out->data;
-	const int out_step = out->step;
+	// local copies, taken once the buffer is sized and its step set below (reading them
+	// here, before uvc_ensure_frame_size, kept a pointer the realloc could free)
+	uint8_t *data;
+	int out_step;
 
 	int num_scanlines, i;
 	lines_read = 0;
@@ -401,6 +444,8 @@ uvc_error_t uvc_mjpeg2rgbx(uvc_frame_t *in, uvc_frame_t *out) {
 	if (UNLIKELY(in->frame_format != UVC_FRAME_FORMAT_MJPEG))
 		return UVC_ERROR_INVALID_PARAM;
 
+	if (UNLIKELY(UVC_FRAME_TOO_LARGE(in)))	// see UVC_MAX_FRAME_SIDE
+		return UVC_ERROR_INVALID_PARAM;
 	if (uvc_ensure_frame_size(out, in->width * in->height * 4) < 0)
 		return UVC_ERROR_NO_MEM;
 
@@ -411,6 +456,8 @@ uvc_error_t uvc_mjpeg2rgbx(uvc_frame_t *in, uvc_frame_t *out) {
 	out->sequence = in->sequence;
 	out->capture_time = in->capture_time;
 	out->source = in->source;
+	data = out->data;	// read after sizing
+	out_step = out->step;
 
 	dinfo.err = jpeg_std_error(&jerr.super);
 	jerr.super.error_exit = _error_exit;
@@ -432,6 +479,14 @@ uvc_error_t uvc_mjpeg2rgbx(uvc_frame_t *in, uvc_frame_t *out) {
 	dinfo.dct_method = JDCT_IFAST;
 
 	jpeg_start_decompress(&dinfo);
+	// The frame's own JPEG header, not the UVC mode, decides
+	// what jpeg_read_scanlines writes: refuse a picture that is not the
+	// mode's size and channel count instead of writing past the out buffer.
+	if (UNLIKELY(dinfo.output_width != out->width
+			|| dinfo.output_height != out->height
+			|| dinfo.output_components != 4)) {
+		goto fail;
+	}
 
 	if (LIKELY(dinfo.output_height == out->height)) {
 		for (; dinfo.output_scanline < dinfo.output_height ;) {
@@ -470,6 +525,11 @@ uvc_error_t uvc_mjpeg2yuyv(uvc_frame_t *in, uvc_frame_t *out) {
 	if (UNLIKELY(in->frame_format != UVC_FRAME_FORMAT_MJPEG))
 		return UVC_ERROR_INVALID_PARAM;
 
+	// YUYV carries two pixels per four bytes: an odd width has no YUYV picture.
+	if (UNLIKELY(in->width & 1))
+		return UVC_ERROR_INVALID_PARAM;
+	if (UNLIKELY(UVC_FRAME_TOO_LARGE(in)))	// see UVC_MAX_FRAME_SIDE
+		return UVC_ERROR_INVALID_PARAM;
 	if (uvc_ensure_frame_size(out, in->width * in->height * 2) < 0)
 		return UVC_ERROR_NO_MEM;
 
@@ -509,6 +569,14 @@ uvc_error_t uvc_mjpeg2yuyv(uvc_frame_t *in, uvc_frame_t *out) {
 
 	// start decompressor
 	jpeg_start_decompress(&dinfo);
+	// The frame's own JPEG header, not the UVC mode, decides
+	// what jpeg_read_scanlines writes: refuse a picture that is not the
+	// mode's size and channel count instead of writing past the out buffer.
+	if (UNLIKELY(dinfo.output_width != out->width
+			|| dinfo.output_height != out->height
+			|| dinfo.output_components != 3)) {
+		goto fail;
+	}
 
 	// these dinfo.xxx valiables are only valid after jpeg_start_decompress
 	const int row_stride = dinfo.output_width * dinfo.output_components;
@@ -529,11 +597,16 @@ uvc_error_t uvc_mjpeg2yuyv(uvc_frame_t *in, uvc_frame_t *out) {
 			for (j = 0; j < num_scanlines; j++) {
 				yuyv = data + (lines_read + j) * out_step;
 				ycbcr = buffer[j];
-				for (i = 0; i < row_stride; i += 24) {	// step by YCbCr x 8 pixels = 3 x 8 bytes
+				for (i = 0; i + 24 <= row_stride; i += 24) {	// step by YCbCr x 8 pixels = 3 x 8 bytes
 					YCbCr_YUYV_2(ycbcr + i, yuyv);
 					YCbCr_YUYV_2(ycbcr + i + 6, yuyv);
 					YCbCr_YUYV_2(ycbcr + i + 12, yuyv);
 					YCbCr_YUYV_2(ycbcr + i + 18, yuyv);
+				}
+				// the last pixels of a row whose width is not a
+				// multiple of 8, a pair at a time (the width is even, checked above)
+				for (; i + 6 <= row_stride; i += 6) {
+					YCbCr_YUYV_2(ycbcr + i, yuyv);
 				}
 			}
 			lines_read += num_scanlines;

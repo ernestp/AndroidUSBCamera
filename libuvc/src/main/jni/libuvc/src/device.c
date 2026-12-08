@@ -104,6 +104,33 @@ uvc_error_t uvc_parse_vs_input_header(uvc_streaming_interface_t *stream_if,
 		const unsigned char *block, size_t block_size);
 
 void _uvc_status_callback(struct libusb_transfer *transfer);
+static void _uvc_cancel_status_xfer(uvc_device_handle_t *devh);
+
+/* Descriptors come from the device: every parser checks the block is long enough for
+ * what it reads before reading it. */
+#define REQUIRE_BLOCK_SIZE(n) do { \
+	if (UNLIKELY(block_size < (size_t)(n))) { \
+		LOGW("%s: descriptor of %zu bytes, need %zu", __func__, block_size, (size_t)(n)); \
+		UVC_EXIT(UVC_ERROR_INVALID_DEVICE); \
+		return UVC_ERROR_INVALID_DEVICE; \
+	} \
+} while (0)
+
+/** @internal
+ * The interface whose number is `number` (an index into config->interface is not an
+ * interface number), or NULL when the configuration has none.
+ */
+const struct libusb_interface *uvc_find_interface(
+		const struct libusb_config_descriptor *config, int number) {
+	int i;
+	if (UNLIKELY(!config)) return NULL;
+	for (i = 0; i < config->bNumInterfaces; i++) {
+		const struct libusb_interface *iface = &config->interface[i];
+		if (iface->num_altsetting > 0 && iface->altsetting[0].bInterfaceNumber == number)
+			return iface;
+	}
+	return NULL;
+}
 
 /** @internal
  * @brief Test whether the specified USB device has been opened as a UVC device
@@ -321,6 +348,7 @@ uvc_error_t uvc_open(uvc_device_t *dev, uvc_device_handle_t **devh) {
 				_uvc_status_callback, internal_devh, 0);
 		ret = libusb_submit_transfer(internal_devh->status_xfer);
 		UVC_DEBUG("libusb_submit_transfer() = %d", ret);
+		internal_devh->status_xfer_active = !ret;
 
 		if (UNLIKELY(ret)) {
 			LOGE("device has a status interrupt endpoint, but unable to read from it");
@@ -945,7 +973,7 @@ uvc_error_t uvc_scan_control(uvc_device_t *dev, uvc_device_info_t *info) {
 		return UVC_ERROR_INVALID_DEVICE;
 	}
 
-	info->ctrl_if.bInterfaceNumber = interface_idx;
+	info->ctrl_if.bInterfaceNumber = if_desc->bInterfaceNumber;
 	if (if_desc->bNumEndpoints != 0) {
 		info->ctrl_if.bEndpointAddress = if_desc->endpoint[0].bEndpointAddress;
 	}
@@ -955,6 +983,11 @@ uvc_error_t uvc_scan_control(uvc_device_t *dev, uvc_device_info_t *info) {
 
 	while (buffer_left >= 3) { // parseX needs to see buf[0,2] = length,type
 		block_size = buffer[0];
+		if (UNLIKELY(block_size < 3 || block_size > buffer_left)) {
+			LOGW("VideoControl descriptor of %zu bytes with %zu left", block_size, buffer_left);
+			ret = UVC_ERROR_INVALID_DEVICE;
+			break;
+		}
 		parse_ret = uvc_parse_vc(dev, info, buffer, block_size);
 
 		if (parse_ret != UVC_SUCCESS) {
@@ -987,6 +1020,7 @@ uvc_error_t uvc_parse_vc_header(uvc_device_t *dev, uvc_device_info_t *info,
 	 + (block[3] >> 4) * 10 + (block[3] & 0x0f);
 	 */
 
+	REQUIRE_BLOCK_SIZE(12);
 	info->ctrl_if.bcdUVC = SW_TO_SHORT(&block[3]);
 
 	switch (info->ctrl_if.bcdUVC) {
@@ -1023,13 +1057,20 @@ uvc_error_t uvc_parse_vc_input_terminal(uvc_device_t *dev,
 
 	UVC_ENTER();
 
+	REQUIRE_BLOCK_SIZE(8);
 	/* only supporting camera-type input terminals */
 	if (SW_TO_SHORT(&block[4]) != UVC_ITT_CAMERA) {
 		UVC_EXIT(UVC_SUCCESS);
 		return UVC_SUCCESS;
 	}
 
+	REQUIRE_BLOCK_SIZE(15);
+	REQUIRE_BLOCK_SIZE(15 + block[14]);	// bControlSize bytes of bmControls
 	term = calloc(1, sizeof(*term));
+	if (UNLIKELY(!term)) {
+		UVC_EXIT(UVC_ERROR_NO_MEM);
+		return UVC_ERROR_NO_MEM;
+	}
 
 	term->bTerminalID = block[3];
 	term->wTerminalType = SW_TO_SHORT(&block[4]);
@@ -1091,7 +1132,13 @@ uvc_error_t uvc_parse_vc_processing_unit(uvc_device_t *dev,
 
 	UVC_ENTER();
 
+	REQUIRE_BLOCK_SIZE(8);
+	REQUIRE_BLOCK_SIZE(8 + block[7]);	// bControlSize bytes of bmControls
 	unit = calloc(1, sizeof(*unit));
+	if (UNLIKELY(!unit)) {
+		UVC_EXIT(UVC_ERROR_NO_MEM);
+		return UVC_ERROR_NO_MEM;
+	}
 	unit->bUnitID = block[3];
 	unit->bSourceID = block[4];
 	unit->request = (unit->bUnitID << 8) | info->ctrl_if.bInterfaceNumber;	// XXX
@@ -1112,12 +1159,21 @@ uvc_error_t uvc_parse_vc_processing_unit(uvc_device_t *dev,
  */
 uvc_error_t uvc_parse_vc_extension_unit(uvc_device_t *dev,
 		uvc_device_info_t *info, const unsigned char *block, size_t block_size) {
-	uvc_extension_unit_t *unit = calloc(1, sizeof(*unit));
+	uvc_extension_unit_t *unit;
 	const uint8_t *start_of_controls;
 	int size_of_controls, num_in_pins;
 	int i;
 
 	UVC_ENTER();
+
+	REQUIRE_BLOCK_SIZE(23);
+	REQUIRE_BLOCK_SIZE(23 + block[21]);	// bNumInPins, then bControlSize
+	REQUIRE_BLOCK_SIZE(23 + block[21] + block[22 + block[21]]);
+	unit = calloc(1, sizeof(*unit));
+	if (UNLIKELY(!unit)) {
+		UVC_EXIT(UVC_ERROR_NO_MEM);
+		return UVC_ERROR_NO_MEM;
+	}
 
 	unit->bUnitID = block[3];
 	memcpy(unit->guidExtensionCode, &block[4], 16);
@@ -1197,7 +1253,15 @@ uvc_error_t uvc_scan_streaming(uvc_device_t *dev, uvc_device_info_t *info,
 
 	ret = UVC_SUCCESS;
 
-	if_desc = &(info->config->interface[interface_idx].altsetting[0]);
+	/* interface_idx is a baInterfaceNr from the VideoControl header: a number the
+	 * device chose, not an index */
+	const struct libusb_interface *iface = uvc_find_interface(info->config, interface_idx);
+	if (UNLIKELY(!iface)) {
+		LOGW("VideoControl header names interface %d, which the configuration lacks", interface_idx);
+		UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+		return UVC_ERROR_INVALID_DEVICE;
+	}
+	if_desc = &iface->altsetting[0];
 	buffer = if_desc->extra;
 	buffer_left = if_desc->extra_length;
 	// XXX some device have it's format descriptions after the endpoint descriptor
@@ -1216,6 +1280,11 @@ uvc_error_t uvc_scan_streaming(uvc_device_t *dev, uvc_device_info_t *info,
 	if (LIKELY(buffer_left >= 3)) {
 		while (buffer_left >= 3) {
 			block_size = buffer[0];
+			if (UNLIKELY(block_size < 3 || block_size > buffer_left)) {
+				LOGW("VideoStreaming descriptor of %zu bytes with %zu left", block_size, buffer_left);
+				ret = UVC_ERROR_INVALID_DEVICE;
+				break;
+			}
 //			MARK("bDescriptorType=0x%02x", buffer[1]);
 			parse_ret = uvc_parse_vs(dev, info, stream_if, buffer, block_size);
 
@@ -1243,6 +1312,7 @@ uvc_error_t uvc_parse_vs_input_header(uvc_streaming_interface_t *stream_if,
 		const unsigned char *block, size_t block_size) {
 	UVC_ENTER();
 
+	REQUIRE_BLOCK_SIZE(13);	// else (block_size - 13) below wraps
 	stream_if->bEndpointAddress = block[6] & 0x8f;
 	stream_if->bTerminalLink = block[8];
 	stream_if->bmInfo = block[7];	// XXX
@@ -1255,6 +1325,10 @@ uvc_error_t uvc_parse_vs_input_header(uvc_streaming_interface_t *stream_if,
 		const uint8_t p = (block_size - 13) / n;
 		if (LIKELY(p)) {
 			uint64_t *bmaControls = (uint64_t *)calloc(p, sizeof(uint64_t));
+			if (UNLIKELY(!bmaControls)) {
+				UVC_EXIT(UVC_ERROR_NO_MEM);
+				return UVC_ERROR_NO_MEM;
+			}
 			stream_if->bmaControls = bmaControls;
 			const uint8_t *bma;
 			int pp, nn;
@@ -1280,7 +1354,12 @@ uvc_error_t uvc_parse_vs_format_uncompressed(
 		size_t block_size) {
 	UVC_ENTER();
 
+	REQUIRE_BLOCK_SIZE(27);
 	uvc_format_desc_t *format = calloc(1, sizeof(*format));
+	if (UNLIKELY(!format)) {
+		UVC_EXIT(UVC_ERROR_NO_MEM);
+		return UVC_ERROR_NO_MEM;
+	}
 
 	format->parent = stream_if;
 	format->bDescriptorSubtype = block[2];
@@ -1309,7 +1388,12 @@ uvc_error_t uvc_parse_vs_frame_format(uvc_streaming_interface_t *stream_if,
 	const unsigned char *block, size_t block_size) {
 	UVC_ENTER();
 
+	REQUIRE_BLOCK_SIZE(28);
 	uvc_format_desc_t *format = calloc(1, sizeof(*format));
+	if (UNLIKELY(!format)) {
+		UVC_EXIT(UVC_ERROR_NO_MEM);
+		return UVC_ERROR_NO_MEM;
+	}
 
 	format->parent = stream_if;
 	format->bDescriptorSubtype = block[2];
@@ -1338,7 +1422,12 @@ uvc_error_t uvc_parse_vs_format_mjpeg(uvc_streaming_interface_t *stream_if,
 		const unsigned char *block, size_t block_size) {
 	UVC_ENTER();
 
+	REQUIRE_BLOCK_SIZE(11);
 	uvc_format_desc_t *format = calloc(1, sizeof(*format));
+	if (UNLIKELY(!format)) {
+		UVC_EXIT(UVC_ERROR_NO_MEM);
+		return UVC_ERROR_NO_MEM;
+	}
 
 	format->parent = stream_if;
 	format->bDescriptorSubtype = block[2];
@@ -1373,8 +1462,19 @@ uvc_error_t uvc_parse_vs_frame_frame(uvc_streaming_interface_t *stream_if,
 
   UVC_ENTER();
 
+  REQUIRE_BLOCK_SIZE(26);
+  REQUIRE_BLOCK_SIZE(block[21] ? 26 + 4 * block[21] : 38);
+  if (UNLIKELY(!stream_if->format_descs)) {
+    LOGW("frame descriptor before any format descriptor");
+    UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+    return UVC_ERROR_INVALID_DEVICE;
+  }
   format = stream_if->format_descs->prev;
   frame = calloc(1, sizeof(*frame));
+  if (UNLIKELY(!frame)) {
+    UVC_EXIT(UVC_ERROR_NO_MEM);
+    return UVC_ERROR_NO_MEM;
+  }
 
   frame->parent = format;
 
@@ -1390,19 +1490,27 @@ uvc_error_t uvc_parse_vs_frame_frame(uvc_streaming_interface_t *stream_if,
   frame->dwBytesPerLine = DW_TO_INT(&block[22]);
 
   if (block[21] == 0) {
-    frame->dwMinFrameInterval = DW_TO_INT(&block[26]);
-    frame->dwMaxFrameInterval = DW_TO_INT(&block[30]);
-    frame->dwFrameIntervalStep = DW_TO_INT(&block[34]);
+    /* No interval is zero: callers divide by them (Parameters.cpp, stream.c) */
+    frame->dwMinFrameInterval = MAX(DW_TO_INT(&block[26]), 1);
+    frame->dwMaxFrameInterval = MAX(DW_TO_INT(&block[30]), frame->dwMinFrameInterval);
+    frame->dwFrameIntervalStep = MAX(DW_TO_INT(&block[34]), 1);
   } else {
     frame->intervals = calloc(block[21] + 1, sizeof(frame->intervals[0]));
+    if (UNLIKELY(!frame->intervals)) {
+      free(frame);
+      UVC_EXIT(UVC_ERROR_NO_MEM);
+      return UVC_ERROR_NO_MEM;
+    }
     p = &block[26];
 
     for (i = 0; i < block[21]; ++i) {
-      frame->intervals[i] = DW_TO_INT(p);
+      frame->intervals[i] = MAX(DW_TO_INT(p), 1);
       p += 4;
     }
     frame->intervals[block[21]] = 0;
   }
+  if (!frame->dwDefaultFrameInterval)
+    frame->dwDefaultFrameInterval = frame->intervals ? frame->intervals[0] : frame->dwMinFrameInterval;
 
   DL_APPEND(format->frame_descs, frame);
 
@@ -1428,8 +1536,19 @@ uvc_error_t uvc_parse_vs_frame_uncompressed(
 
 	UVC_ENTER();
 
+	REQUIRE_BLOCK_SIZE(26);
+	REQUIRE_BLOCK_SIZE(block[25] ? 26 + 4 * block[25] : 38);
+	if (UNLIKELY(!stream_if->format_descs)) {
+		LOGW("frame descriptor before any format descriptor");
+		UVC_EXIT(UVC_ERROR_INVALID_DEVICE);
+		return UVC_ERROR_INVALID_DEVICE;
+	}
 	format = stream_if->format_descs->prev;
 	frame = calloc(1, sizeof(*frame));
+	if (UNLIKELY(!frame)) {
+		UVC_EXIT(UVC_ERROR_NO_MEM);
+		return UVC_ERROR_NO_MEM;
+	}
 
 	frame->parent = format;
 
@@ -1445,11 +1564,19 @@ uvc_error_t uvc_parse_vs_frame_uncompressed(
 	n = frame->bFrameIntervalType = block[25];
 
 	if (!n) {
-		frame->dwMinFrameInterval = DW_TO_INT(&block[26]);
-		frame->dwMaxFrameInterval = DW_TO_INT(&block[30]);
-		frame->dwFrameIntervalStep = DW_TO_INT(&block[34]);
+		/* No interval is zero: callers divide by them (Parameters.cpp, stream.c) */
+		frame->dwMinFrameInterval = MAX(DW_TO_INT(&block[26]), 1);
+		frame->dwMaxFrameInterval = MAX(DW_TO_INT(&block[30]), frame->dwMinFrameInterval);
+		frame->dwFrameIntervalStep = MAX(DW_TO_INT(&block[34]), 1);
+		if (!frame->dwDefaultFrameInterval)
+			frame->dwDefaultFrameInterval = frame->dwMinFrameInterval;
 	} else {
 		frame->intervals = calloc(n + 1, sizeof(frame->intervals[0]));
+		if (UNLIKELY(!frame->intervals)) {
+			free(frame);
+			UVC_EXIT(UVC_ERROR_NO_MEM);
+			return UVC_ERROR_NO_MEM;
+		}
 		p = &block[26];
 
 		for (i = 0; i < n; ++i) {
@@ -1560,6 +1687,8 @@ void uvc_close(uvc_device_handle_t *devh) {
 
 	if (devh->streams)
 		uvc_stop_streaming(devh);
+
+	_uvc_cancel_status_xfer(devh);
 
 	uvc_release_if(devh, devh->info->ctrl_if.bInterfaceNumber);
 
@@ -1769,6 +1898,9 @@ void _uvc_status_callback(struct libusb_transfer *transfer) {
 	case LIBUSB_TRANSFER_CANCELLED:
 	case LIBUSB_TRANSFER_NO_DEVICE:
 		UVC_DEBUG("not processing/resubmitting, status = %d", transfer->status);
+		pthread_mutex_lock(&devh->status_mutex);
+		devh->status_xfer_active = 0;
+		pthread_mutex_unlock(&devh->status_mutex);
 		UVC_EXIT_VOID();
 		return;
 	case LIBUSB_TRANSFER_COMPLETED:
@@ -1781,10 +1913,43 @@ void _uvc_status_callback(struct libusb_transfer *transfer) {
 		break;
 	}
 
-	uvc_error_t ret = libusb_submit_transfer(transfer);
-	UVC_DEBUG("libusb_submit_transfer() = %d", ret);
+	pthread_mutex_lock(&devh->status_mutex);
+	if (devh->closing || libusb_submit_transfer(transfer)) {
+		devh->status_xfer_active = 0;
+	}
+	pthread_mutex_unlock(&devh->status_mutex);
 
 	UVC_EXIT_VOID();
+}
+
+/** @internal
+ * Cancels the status interrupt transfer and waits (up to 1 s) for its callback, so
+ * it is never freed, nor its device handle, while libusb still owns it.
+ */
+static void _uvc_cancel_status_xfer(uvc_device_handle_t *devh) {
+	int active, i;
+
+	if (!devh->status_xfer)
+		return;
+	pthread_mutex_lock(&devh->status_mutex);
+	devh->closing = 1;
+	active = devh->status_xfer_active;
+	pthread_mutex_unlock(&devh->status_mutex);
+	if (!active)
+		return;
+
+	libusb_cancel_transfer(devh->status_xfer);
+	for (i = 0; active && i < 100; i++) {
+		usleep(10000);
+		pthread_mutex_lock(&devh->status_mutex);
+		active = devh->status_xfer_active;
+		pthread_mutex_unlock(&devh->status_mutex);
+	}
+	if (UNLIKELY(active)) {
+		/* Leak it rather than free it under libusb */
+		LOGE("status transfer did not complete after cancel; leaking it");
+		devh->status_xfer = NULL;
+	}
 }
 
 /** @brief Set a callback function to receive status updates

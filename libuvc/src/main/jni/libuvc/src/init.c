@@ -208,6 +208,8 @@ void uvc_exit(uvc_context_t *ctx) {
  */
 void uvc_start_handler_thread(uvc_context_t *ctx) {
 	if (ctx->own_usb_ctx) {
+		/* uvc_close set it when the last device closed; a later open needs a live thread */
+		ctx->kill_handler_thread = 0;
 		pthread_create(&ctx->handler_thread, NULL, _uvc_handle_events, (void*) ctx);
 	}
 }

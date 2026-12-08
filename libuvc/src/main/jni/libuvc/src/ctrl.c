@@ -50,7 +50,9 @@
 static const int REQ_TYPE_SET = 0x21;
 static const int REQ_TYPE_GET = 0xa1;
 
-#define CTRL_TIMEOUT_MILLIS 0
+/* A control request a device never answers would otherwise block its caller for ever
+ * (0 is no timeout in libusb). 5 s is what Linux's uvcvideo allows a control. */
+#define CTRL_TIMEOUT_MILLIS 5000
 
 /***** GENERIC CONTROLS *****/
 /**
