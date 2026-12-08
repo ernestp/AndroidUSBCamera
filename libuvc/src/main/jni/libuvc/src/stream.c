@@ -676,6 +676,20 @@ static int _uvc_pending_transfers(uvc_stream_handle_t *strmh) {
 }
 
 /** @internal
+ * _uvc_pending_transfers for a caller that does not hold cb_mutex. A transfer's
+ * callback empties its slot and then unlocks, and that unlock is the last time it
+ * touches the stream, so a count of 0 taken under the lock means every callback
+ * is done with the handle.
+ */
+static int _uvc_pending_transfers_sync(uvc_stream_handle_t *strmh) {
+	int n;
+	pthread_mutex_lock(&strmh->cb_mutex);
+	n = _uvc_pending_transfers(strmh);
+	pthread_mutex_unlock(&strmh->cb_mutex);
+	return n;
+}
+
+/** @internal
  * Frees the buffers of transfers [from, LIBUVC_NUM_TRANSFER_BUFS) allocated but never
  * submitted, so no callback will ever free them.
  */
@@ -1951,12 +1965,14 @@ void uvc_stream_close(uvc_stream_handle_t *strmh) {
 
 	if (!strmh) { UVC_EXIT_VOID(); return; }
 
-	if (strmh->running || strmh->cb_thread_started || _uvc_pending_transfers(strmh))
+	if (strmh->running || strmh->cb_thread_started || _uvc_pending_transfers_sync(strmh))
 		uvc_stream_stop(strmh);
 
 	uvc_release_if(strmh->devh, strmh->stream_if->bInterfaceNumber);
 
-	if (UNLIKELY(_uvc_pending_transfers(strmh))) {
+	/* Counted under cb_mutex: a callback that has just emptied the last slot still
+	 * holds the lock, and must be out of it before the handle is freed below. */
+	if (UNLIKELY(_uvc_pending_transfers_sync(strmh))) {
 		/* A transfer libusb never completed still points at this handle and its
 		 * buffers: leak them rather than free them under it. */
 		LOGE("stream %p leaked: transfers never completed", strmh);
